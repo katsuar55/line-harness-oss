@@ -244,7 +244,7 @@ export type Env = {
     //   既定 (未設定) = off — 今までどおり (privacy_consents に触れない)。
     //   ⚠️ 有効化の前に migration 081 (privacy_consents) を適用すること。
     PRIVACY_CONSENT_ENABLED?: string;
-    // 記録の保持期間 (GATE-3): 'true' で最後の利用から 12 か月を過ぎた人の記録・食事写真を
+    // 記録の保持期間 (GATE-3): 'true' で最後に記録した日から 12 か月を過ぎた人の記録・食事写真を
     //   JST 03:50-03:54 の cron で削除する (1 回の上限あり・続きは翌日)。既定 off。
     //   RECORD_RETENTION_DRY_RUN='true' のときは件数を数えてログに出すだけで消さない。
     //   RECORD_RETENTION_FORCE='true' で時間帯の判定を bypass (手動・テスト用)。
@@ -837,7 +837,7 @@ async function scheduled(
     ),
   );
 
-  // ミニアプリの記録の保持期間 (GATE-3, 2026-12): 最後の利用から 12 か月を過ぎた人の
+  // ミニアプリの記録の保持期間 (GATE-3, 2026-12): 最後に記録した日から 12 か月を過ぎた人の
   //   health_logs / intake_logs / food_logs / daily_food_stats と食事写真 (R2) を削除。
   //   JST 03:50-03:54 のみ trigger (03:00〜03:40 の cleanup 系列と stagger)。1 回の上限あり・続きは翌日。
   //   gate RECORD_RETENTION_ENABLED (既定 off = D1/R2 に触れない)。RECORD_RETENTION_DRY_RUN='true' は数えるだけ。

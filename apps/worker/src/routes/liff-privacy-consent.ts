@@ -6,9 +6,10 @@
  *
  * 認証: liffAuthMiddleware (/api/liff/* 自動)。liffUser 不在は 401。
  * gate PRIVACY_CONSENT_ENABLED (既定 off):
- *   - GET  は常に { required: false } (= 同意不要) を返し D1 を読まない
- *   - POST は 404 (呼ぶ画面が出ないので inert。D1 に書かない)
- * 知らない種類・版は 400。同じ人の再同意は 1 行に収束する (upsertPrivacyConsent)。
+ *   - GET / POST とも 404 (未登録のパスと同じ応答。D1 に触れない)。
+ *     呼ぶ画面も off では emit されないので、off の間は「同意不要」と同じ扱いになる
+ * 本文がオブジェクトでない (null・配列・文字列など) ときは 400 invalid_body、
+ * 知らない種類・版は 400 unknown_consent。同じ人の再同意は 1 行に収束する (upsertPrivacyConsent)。
  */
 import { Hono } from 'hono';
 import type { Env } from '../index.js';
@@ -24,6 +25,11 @@ import {
 
 export const liffPrivacyConsent = new Hono<Env>();
 
+/** gate off の応答。index.ts の app.notFound (未登録の /api/ パス) と同じ形にする。 */
+function notFound(c: { json: (body: unknown, status: 404) => Response }): Response {
+  return c.json({ success: false, error: 'Not found' }, 404);
+}
+
 function getFriendId(c: { get: (key: string) => unknown }): string | null {
   const user = c.get('liffUser') as { friendId?: string } | undefined;
   return user?.friendId ?? null;
@@ -34,14 +40,13 @@ liffPrivacyConsent.get('/api/liff/privacy/consent', async (c) => {
     const friendId = getFriendId(c);
     if (!friendId) return c.json({ success: false, error: 'Unauthorized' }, 401);
 
+    if (!isPrivacyConsentEnabled(c.env)) return notFound(c);
+
     const base = {
       consentType: RECORDS_CONSENT_TYPE,
       policyVersion: RECORDS_POLICY_VERSION,
       policyUrl: PRIVACY_POLICY_URL,
     };
-    if (!isPrivacyConsentEnabled(c.env)) {
-      return c.json({ success: true, data: { ...base, required: false, consented: false } });
-    }
     const consented = await hasRecordsConsent(c.env.DB, friendId);
     return c.json({ success: true, data: { ...base, required: !consented, consented } });
   } catch (err) {
@@ -54,14 +59,18 @@ liffPrivacyConsent.post('/api/liff/privacy/consent', async (c) => {
   try {
     const friendId = getFriendId(c);
     if (!friendId) return c.json({ success: false, error: 'Unauthorized' }, 401);
-    if (!isPrivacyConsentEnabled(c.env)) return c.json({ success: false, error: 'Not found' }, 404);
+    if (!isPrivacyConsentEnabled(c.env)) return notFound(c);
 
-    let body: { consentType?: unknown; policyVersion?: unknown };
+    let parsed: unknown;
     try {
-      body = await c.req.json();
+      parsed = await c.req.json();
     } catch {
       return c.json({ success: false, error: 'invalid_body' }, 400);
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ success: false, error: 'invalid_body' }, 400);
+    }
+    const body = parsed as { consentType?: unknown; policyVersion?: unknown };
     if (!isKnownConsent(body.consentType, body.policyVersion)) {
       return c.json({ success: false, error: 'unknown_consent' }, 400);
     }

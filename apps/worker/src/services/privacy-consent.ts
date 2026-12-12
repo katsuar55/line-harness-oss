@@ -2,7 +2,7 @@
  * ミニアプリの「記録」の利用目的への同意 (GATE-3) — gate と判定。
  *
  * gate `PRIVACY_CONSENT_ENABLED` (既定 off)。off のとき:
- *   - 同意の状態の API は常に「同意不要」を返す
+ *   - 同意の API (GET/POST) は 404 (未登録のパスと同じ。呼ぶ画面も出ない)
  *   - 記録の書き込み・LINE の食事写真・月ごとのまとめ・栄養のおすすめは今までどおり
  *   - D1 (privacy_consents) に一切触れない (migration 081 未適用でも無害)
  *

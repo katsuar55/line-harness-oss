@@ -1,8 +1,8 @@
 /**
- * GATE-3: 記録の保持期間 (最後の利用から 12 か月で削除) の cron — 実 SQLite + 偽の R2 で検証。
+ * GATE-3: 記録の保持期間 (最後に記録した日から 12 か月で削除) の cron — 実 SQLite + 偽の R2 で検証。
  *
  *   - gate off は D1 にも R2 にも触れない / 時間帯の判定 (JST 03:50-03:54) と FORCE
- *   - 対象の選び方 (最後の利用日)・1 回の上限・DRY_RUN (数えるだけ)
+ *   - 対象の選び方 (最後に記録した日)・1 回の上限・DRY_RUN (数えるだけ)
  *   - 画像 → 行 の順。画像が消せない人は行も残す (翌日に再挑戦)
  *   - 監査ログ・cron_run_logs には件数だけ (友だち id・URL を出さない)
  */
@@ -11,7 +11,7 @@ import {
   processRecordRetention,
   isRecordRetentionWindow,
   retentionCutoffDate,
-  foodImageKeyFromUrl,
+  ownedFoodImageKey,
 } from '../services/record-retention.js';
 import { createSchemaDb, asD1, insertFriend } from './helpers/sqlite-d1.js';
 import type { SqliteDatabase } from './helpers/sqlite-d1.js';
@@ -42,7 +42,7 @@ function n(sql: string): number {
   return Number((raw.prepare(sql).get() as { n: number }).n);
 }
 
-/** 1 人ぶんの古い記録 (最後の利用 = lastDate) を作る */
+/** 1 人ぶんの古い記録 (最後に記録した日 = lastDate) を作る */
 function seedOld(friendId: string, lastDate: string, withImage = true): void {
   raw.prepare(`INSERT INTO health_logs (friend_id, log_date, created_at) VALUES (?, ?, ?)`)
     .run(friendId, lastDate, `${lastDate}T08:00:00.000+09:00`);
@@ -61,7 +61,7 @@ function seedOld(friendId: string, lastDate: string, withImage = true): void {
 }
 
 function envOn(extra: Record<string, string> = {}) {
-  return { DB: db, IMAGES: r2 as unknown as R2Bucket, RECORD_RETENTION_ENABLED: 'true', ...extra };
+  return { DB: db, IMAGES: r2 as unknown as R2Bucket, WORKER_URL: 'https://w.example', RECORD_RETENTION_ENABLED: 'true', ...extra };
 }
 
 describe('gate と時間帯', () => {
@@ -91,7 +91,7 @@ describe('gate と時間帯', () => {
 });
 
 describe('削除', () => {
-  it('最後の利用から 12 か月を過ぎた人だけ、4 テーブルと画像を消す', async () => {
+  it('最後に記録した日から 12 か月を過ぎた人だけ、4 テーブルと画像を消す', async () => {
     seedOld('F1', '2025-12-12'); // cutoff (2025-12-13) の前日 → 対象
     seedOld('F2', '2025-12-13'); // ちょうど 12 か月 → 残す
     seedOld('F3', '2024-06-01'); // 古い → 対象
@@ -153,7 +153,7 @@ describe('削除', () => {
 
   it('画像があるのに bucket が無いときも行を残す (画像の場所を失わない)', async () => {
     seedOld('F1', '2024-06-01');
-    const r = await processRecordRetention({ DB: db, RECORD_RETENTION_ENABLED: 'true' }, { now: IN_WINDOW });
+    const r = await processRecordRetention({ DB: db, WORKER_URL: 'https://w.example', RECORD_RETENTION_ENABLED: 'true' }, { now: IN_WINDOW });
     expect(r.errors).toBe(1);
     expect(n(`SELECT COUNT(*) AS n FROM food_logs`)).toBe(1);
   });
@@ -198,14 +198,105 @@ describe('helpers', () => {
   });
 
   it.each([
-    ['https://w.example/images/food/abc-123.jpg', 'food/abc-123.jpg'],
-    ['https://w.example/api/images/food/abc-123.png?x=1', 'food/abc-123.png'],
-    ['https://w.example/images/food/abc.webp#frag', 'food/abc.webp'],
-    ['https://w.example/images/food/../secret.jpg', null],
-    ['https://w.example/images/other/abc.jpg', null],
-    ['https://evil.example/x.jpg', null],
-    ['', null],
-  ])('foodImageKeyFromUrl(%s) = %s', (url, expected) => {
-    expect(foodImageKeyFromUrl(url)).toBe(expected);
+    ['自分の Worker・その行の id', 'https://w.example/images/food/abc-123.jpg', 'abc-123', 'food/abc-123.jpg'],
+    ['クエリは無視', 'https://w.example/images/food/abc-123.png?x=1', 'abc-123', 'food/abc-123.png'],
+    ['別の行の id', 'https://w.example/images/food/other-9.jpg', 'abc-123', null],
+    ['id の前方一致だけ', 'https://w.example/images/food/abc-1234.jpg', 'abc-123', null],
+    ['別のホスト', 'https://evil.example/images/food/abc-123.jpg', 'abc-123', null],
+    ['同じホストの別ポート', 'https://w.example:8443/images/food/abc-123.jpg', 'abc-123', null],
+    ['/api/images/ (webhook は書かない形)', 'https://w.example/api/images/food/abc-123.jpg', 'abc-123', null],
+    ['traversal', 'https://w.example/images/food/abc-123.jpg/../../x', 'abc-123', null],
+    ['拡張子に記号', 'https://w.example/images/food/abc-123.j%2Fg', 'abc-123', null],
+    ['URL でない', 'not a url', 'abc-123', null],
+  ])('ownedFoodImageKey: %s', (_label, url, id, expected) => {
+    expect(ownedFoodImageKey(url, id, 'https://w.example')).toBe(expected);
+  });
+
+  it('ownedFoodImageKey: WORKER_URL が無ければ確かめられないので null', () => {
+    expect(ownedFoodImageKey('https://w.example/images/food/a.jpg', 'a', undefined)).toBeNull();
+  });
+});
+
+describe('レビュー指摘への守り', () => {
+  it('持ち主を確かめられない画像は消さずに飛ばす (行は消す)', async () => {
+    raw.prepare(`INSERT INTO food_logs (id, friend_id, ate_at, image_url, created_at) VALUES
+      ('fd-own', 'F1', '2025-01-01', 'https://w.example/images/food/fd-own.jpg', '2025-01-01T12:00:00.000'),
+      ('fd-x', 'F1', '2025-01-01', 'https://w.example/images/food/fd-own.jpg', '2025-01-01T12:00:00.000'),
+      ('fd-y', 'F1', '2025-01-01', 'https://evil.example/images/food/fd-y.jpg', '2025-01-01T12:00:00.000')`).run();
+    const r = await processRecordRetention(envOn(), { now: IN_WINDOW });
+    expect(r2Deleted).toEqual(['food/fd-own.jpg']);
+    expect(r).toMatchObject({ images: 1, imagesSkipped: 2, rows: { food: 3 } });
+    expect(n(`SELECT COUNT(*) AS n FROM food_logs`)).toBe(0);
+  });
+
+  it('選んだ後に本人が記録したら、R2 も行も触らずに飛ばす', async () => {
+    seedOld('F1', '2024-06-01');
+    // 計画のクエリが終わった直後に本人が記録した、という状況を作る
+    const racing = {
+      ...db,
+      prepare(sql: string) {
+        const stmt = db.prepare(sql);
+        if (!sql.includes('SELECT t, k, img, d')) return stmt;
+        return {
+          bind: (...p: unknown[]) => {
+            const b = (stmt as unknown as { bind: (...x: unknown[]) => { all: () => Promise<unknown> } }).bind(...p);
+            return {
+              all: async () => {
+                const res = await b.all();
+                raw.prepare(`INSERT INTO intake_logs (friend_id, logged_at, created_at) VALUES ('F1', '2026-12-13', '2026-12-13T03:51:00.000+09:00')`).run();
+                return res;
+              },
+            };
+          },
+        };
+      },
+      batch: db.batch.bind(db),
+    } as unknown as D1Database;
+    const r = await processRecordRetention({ ...envOn(), DB: racing }, { now: IN_WINDOW });
+    expect(r).toMatchObject({ skippedActive: 1, images: 0, rows: { health: 0, intake: 0, food: 0, stats: 0 } });
+    expect(r2.delete).not.toHaveBeenCalled();
+    expect(n(`SELECT COUNT(*) AS n FROM health_logs WHERE friend_id = 'F1'`)).toBe(1);
+    expect(n(`SELECT COUNT(*) AS n FROM food_logs WHERE friend_id = 'F1'`)).toBe(1);
+  });
+
+  it('D1 の削除が失敗しても行は全部残り、翌日に画像と行をやり直せる', async () => {
+    seedOld('F1', '2024-06-01');
+    raw.exec(`CREATE TRIGGER boom BEFORE DELETE ON health_logs BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+    const first = await processRecordRetention(envOn(), { now: IN_WINDOW });
+    expect(first.errors).toBe(1);
+    expect(r2Deleted).toEqual(['food/fd-F1.jpg']);
+    for (const t of ['health_logs', 'intake_logs', 'food_logs', 'daily_food_stats']) {
+      expect(n(`SELECT COUNT(*) AS n FROM ${t} WHERE friend_id = 'F1'`)).toBe(1);
+    }
+    raw.exec('DROP TRIGGER boom');
+    const second = await processRecordRetention(envOn(), { now: IN_WINDOW });
+    expect(second).toMatchObject({ errors: 0, rows: { health: 1, intake: 1, food: 1, stats: 1 } });
+    expect(r2Deleted).toEqual(['food/fd-F1.jpg', 'food/fd-F1.jpg']);
+  });
+
+  it('画像の数の上限: 合計を超えたら止め、残りは翌日', async () => {
+    for (const f of ['F1', 'F2', 'F3']) seedOld(f, '2024-06-01');
+    const r = await processRecordRetention(envOn(), { now: IN_WINDOW, maxImagesPerRun: 2 });
+    expect(r).toMatchObject({ images: 2, capped: true });
+    expect(r2Deleted).toHaveLength(2);
+    expect(n(`SELECT COUNT(*) AS n FROM food_logs`)).toBe(1);
+  });
+
+  it('行の数の上限: 1 人の量が上限を超えたら古い行から上限ぶんだけ消し、残りは翌日', async () => {
+    for (let i = 0; i < 7; i++) {
+      raw.prepare(`INSERT INTO food_logs (id, friend_id, ate_at, image_url, created_at) VALUES (?, 'F1', '2024-01-01', ?, ?)`)
+        .run(`fd-${i}`, `https://w.example/images/food/fd-${i}.jpg`, `2024-01-0${i + 1}T12:00:00.000`);
+    }
+    const first = await processRecordRetention(envOn(), { now: IN_WINDOW, maxRowsPerRun: 3 });
+    expect(first).toMatchObject({ rows: { food: 3 }, images: 3, capped: true });
+    expect(r2Deleted).toEqual(['food/fd-0.jpg', 'food/fd-1.jpg', 'food/fd-2.jpg']);
+    expect((raw.prepare(`SELECT id FROM food_logs ORDER BY id`).all() as Array<{ id: string }>).map((x) => x.id))
+      .toEqual(['fd-3', 'fd-4', 'fd-5', 'fd-6']);
+
+    const second = await processRecordRetention(envOn(), { now: IN_WINDOW, maxRowsPerRun: 3 });
+    expect(second).toMatchObject({ rows: { food: 3 }, capped: true });
+    const third = await processRecordRetention(envOn(), { now: IN_WINDOW, maxRowsPerRun: 3 });
+    expect(third).toMatchObject({ rows: { food: 1 }, capped: false });
+    expect(n(`SELECT COUNT(*) AS n FROM food_logs`)).toBe(0);
   });
 });

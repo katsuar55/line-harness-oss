@@ -77,10 +77,10 @@ beforeEach(() => {
 });
 
 describe('GET /api/liff/privacy/consent', () => {
-  it('gate off は常に「同意不要」を返し、D1 を読まない', async () => {
+  it('gate off は 404 (未登録のパスと同じ応答) で、D1 を読まない', async () => {
     const r = await call('GET', '/api/liff/privacy/consent', { on: false, dbOverride: explodingDb });
-    expect(r.status).toBe(200);
-    expect(r.json.data).toMatchObject({ required: false, consented: false });
+    expect(r.status).toBe(404);
+    expect(r.json).toEqual({ success: false, error: 'Not found' });
   });
 
   it('gate on・未同意 → required: true', async () => {
@@ -110,6 +110,7 @@ describe('POST /api/liff/privacy/consent', () => {
   it('gate off は 404 で D1 に書かない', async () => {
     const r = await call('POST', '/api/liff/privacy/consent', { on: false, body: CONSENT_BODY, dbOverride: explodingDb });
     expect(r.status).toBe(404);
+    expect(r.json).toEqual({ success: false, error: 'Not found' });
   });
 
   it.each([
@@ -121,6 +122,23 @@ describe('POST /api/liff/privacy/consent', () => {
   ])('%s → 400 で書かない', async (_label, body) => {
     const r = await call('POST', '/api/liff/privacy/consent', { on: true, body });
     expect(r.status).toBe(400);
+    expect(count(`SELECT COUNT(*) AS n FROM privacy_consents`)).toBe(0);
+  });
+
+  it.each([
+    ['null', 'null'],
+    ['配列', JSON.stringify([CONSENT_BODY])],
+    ['文字列', JSON.stringify('records_v1')],
+    ['数値', '42'],
+    ['JSON でない', '{not json'],
+  ])('本文が %s → 400 invalid_body で書かない', async (_label, bodyText) => {
+    const res = await buildApp().request(
+      '/api/liff/privacy/consent',
+      { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-test-friend': 'F1' }, body: bodyText },
+      envOf(true),
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ success: false, error: 'invalid_body' });
     expect(count(`SELECT COUNT(*) AS n FROM privacy_consents`)).toBe(0);
   });
 

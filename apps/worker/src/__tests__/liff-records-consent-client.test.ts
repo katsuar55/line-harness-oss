@@ -59,7 +59,7 @@ describe('emit の形', () => {
     expect(html).toContain('>今はしない<');
     // 文面はオーナー決定のまま (句読点まで)
     expect(RECORDS_CONSENT_BODY).toBe(
-      '体重・体調・お通じ・気分・食事の内容と写真・服用の記録は、あなたがご自身の様子を見返し、グラフや月ごとのまとめをお届けするために使います。入力は任意です。病気や治療、お薬のことは書かないでください。記録は最後のご利用から12か月で自動で削除します。',
+      '体重・体調・お通じ・気分・食事の内容と写真・服用の記録は、あなたがご自身の様子を見返し、グラフや月ごとのまとめをお届けするために使います。入力は任意です。病気や治療、お薬のことは書かないでください。記録は最後に記録した日から12か月で自動で削除します。',
     );
   });
 
@@ -233,6 +233,28 @@ describe('client JS の動き', () => {
     expect(h.sheetOpen()).toBe(true);
     await h.api.rcAgree();
     expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it('409 で続ける操作が無いとき: 同意の後に「もう一度記録してください」と出す', async () => {
+    const h = harness({ state: 'consented' });
+    h.api.rcOnConsentRequired(null);
+    expect(h.sheetOpen()).toBe(true);
+    await h.api.rcAgree();
+    expect(h.sheetOpen()).toBe(false);
+    expect(h.toasts.at(-1)).toBe('同意しました。もう一度記録してください');
+  });
+
+  it('「記録」タブを開いて同意したとき (止めた操作なし) は、もう一度を頼まない', async () => {
+    const h = harness({ state: 'required' });
+    h.api.rcOnRecordTab();
+    await flush();
+    await h.api.rcAgree();
+    expect(h.toasts.at(-1)).toBe('ありがとうございます。記録できるようになりました');
+  });
+
+  it('文面は実装 (最後に記録した日から 12 か月) と一致する', () => {
+    expect(RECORDS_CONSENT_BODY).toContain('最後に記録した日から12か月');
+    expect(RECORDS_CONSENT_BODY).not.toContain('最後のご利用');
   });
 
   it('同意の記録に失敗したらシートを開いたまま、止めた操作も続けない', async () => {

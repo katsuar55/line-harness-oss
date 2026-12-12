@@ -79,8 +79,18 @@ export function asD1(db: SqliteDatabase): D1Database {
         ...make([]),
       };
     },
-    batch: async () => {
-      throw new Error('batch not implemented in sqlite-d1 helper');
+    // D1 の batch と同じく 1 トランザクションで順に実行し、どれかが失敗したら全部を戻す。
+    batch: async (stmts: Array<{ run: () => Promise<unknown> }>) => {
+      db.exec('BEGIN');
+      try {
+        const results: unknown[] = [];
+        for (const s of stmts) results.push(await s.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
     dump: async () => {
       throw new Error('dump not implemented');

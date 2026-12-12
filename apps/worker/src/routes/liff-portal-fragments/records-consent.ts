@@ -23,7 +23,7 @@ export const RECORDS_CONSENT_TITLE = '記録のご利用について';
 export const RECORDS_CONSENT_BODY =
   '体重・体調・お通じ・気分・食事の内容と写真・服用の記録は、あなたがご自身の様子を見返し、' +
   'グラフや月ごとのまとめをお届けするために使います。入力は任意です。' +
-  '病気や治療、お薬のことは書かないでください。記録は最後のご利用から12か月で自動で削除します。';
+  '病気や治療、お薬のことは書かないでください。記録は最後に記録した日から12か月で自動で削除します。';
 export const RECORDS_CONSENT_AGREE = '同意して記録する';
 export const RECORDS_CONSENT_DECLINE = '今はしない';
 
@@ -85,7 +85,8 @@ export function recordsConsentJs(cfg: RecordsConsentJsConfig): string {
     "var RC_CONSENT_TYPE = '" + safeToken(cfg.consentType) + "';",
     "var RC_POLICY_VERSION = '" + safeToken(cfg.policyVersion) + "';",
     '// state: null (未取得) / required / consented / not_required',
-    'var __rc = { state: null, loading: null, pending: null, declined: false, busy: false };',
+    '// retryHint: 止めた操作を自動で続けられない (409 を受けた) ので、同意の後にもう一度の記録を頼む',
+    'var __rc = { state: null, loading: null, pending: null, retryHint: false, declined: false, busy: false };',
     '',
     'function rcIsDemo() { return (typeof isDemo !== "undefined") && !!isDemo; }',
     '',
@@ -118,6 +119,7 @@ export function recordsConsentJs(cfg: RecordsConsentJsConfig): string {
     "  var el = document.getElementById('rc-sheet');",
     '  if (!el) return;',
     "  __rc.pending = (typeof retry === 'function') ? retry : null;",
+    '  __rc.retryHint = false;',
     "  el.style.display = 'flex';",
     "  el.classList.add('rc-open');",
     "  var btn = document.getElementById('rc-agree');",
@@ -152,6 +154,8 @@ export function recordsConsentJs(cfg: RecordsConsentJsConfig): string {
     'function rcOnConsentRequired(retry) {',
     "  __rc.state = 'required';",
     '  rcShow(retry);',
+    '  // 続ける操作が渡されなかった (書き込みは 409 で止まったまま) ときは、同意の後にもう一度を頼む',
+    "  __rc.retryHint = (typeof retry !== 'function');",
     '}',
     '',
     'async function rcAgree() {',
@@ -166,9 +170,17 @@ export function recordsConsentJs(cfg: RecordsConsentJsConfig): string {
     '      __rc.declined = false;',
     '      rcHide();',
     '      var next = __rc.pending;',
+    '      var hint = __rc.retryHint;',
     '      __rc.pending = null;',
-    "      showToast('ありがとうございます。記録できるようになりました');",
-    '      if (next) { next(); }',
+    '      __rc.retryHint = false;',
+    '      if (next) {',
+    "        showToast('ありがとうございます。記録できるようになりました');",
+    '        next();',
+    '      } else if (hint) {',
+    "        showToast('同意しました。もう一度記録してください');",
+    '      } else {',
+    "        showToast('ありがとうございます。記録できるようになりました');",
+    '      }',
     '    } else {',
     "      showToast('通信に失敗しました。もう一度お試しください');",
     '    }',
@@ -183,6 +195,7 @@ export function recordsConsentJs(cfg: RecordsConsentJsConfig): string {
     'function rcDecline() {',
     '  __rc.declined = true;',
     '  __rc.pending = null;',
+    '  __rc.retryHint = false;',
     '  rcHide();',
     "  showToast('記録の入力は、同意いただくと使えます。これまでの記録はご覧いただけます');",
     '}',
