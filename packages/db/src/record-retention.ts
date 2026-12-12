@@ -14,7 +14,17 @@
  *   - 消すのは planFriendRecordDeletion が選んだ「cutoff より前の行」だけ (id を指定)
  *   - さらに DELETE 自体に「その人に cutoff 以降の記録が 1 行も無いこと」(NOT EXISTS) を付ける。
  *     本人がまた使い始めていたら 1 行も消さない (= 過去の記録も残す)
- *   - 4 テーブルの DELETE は db.batch で 1 トランザクションにまとめる
+ *   - 6 テーブルの DELETE は db.batch で 1 トランザクションにまとめる
+ *
+ * 記録から作った物 (2026-12-13 オーナー決定で対象に追加):
+ *   - monthly_food_reports (月ごとの食事レポート) / nutrition_recommendations (栄養のおすすめ)
+ *   - 消すのは記録と同じ人 (最後に記録した日が cutoff より前) の、cutoff より前に作られた行
+ *   - 判定に使う列は両方とも generated_at = その行が作られた時刻。
+ *     monthly_food_reports.year_month は「どの月のまとめか」(作成日ではない)、
+ *     nutrition_recommendations の sent_at / clicked_at / converted_at は作った後の出来事なので使わない
+ *   - 「最後に記録した日」の判定には含めない (cron が自動で作る物で、本人が記録した日ではない)
+ *   - 他の表からの参照 (外部キー・id の保存) は無い (grep 済み)。週のコーチの「7 日以内に作成済み」の
+ *     判定や管理画面の集計は期間で読むだけなので、12 か月より前の行が消えても壊れない
  */
 
 export interface FriendRecordCounts {
@@ -22,6 +32,10 @@ export interface FriendRecordCounts {
   intake: number;
   food: number;
   stats: number;
+  /** monthly_food_reports */
+  reports: number;
+  /** nutrition_recommendations */
+  recommendations: number;
 }
 
 /** 削除の計画 (1 人ぶん)。各配列は消す行の識別子 (daily_food_stats は date)。 */
@@ -30,6 +44,10 @@ export interface FriendDeletionPlan {
   intakeIds: string[];
   foodRows: Array<{ id: string; imageUrl: string | null }>;
   statsDates: string[];
+  /** monthly_food_reports の year_month */
+  reportMonths: string[];
+  /** nutrition_recommendations の id */
+  recommendationIds: string[];
   /** 上限で切ったため、この人の cutoff より前の行がまだ残る */
   truncated: boolean;
 }
@@ -50,6 +68,10 @@ const RECENT_USE_EXISTS = `EXISTS (
 
 /**
  * 最後に記録した日が cutoffDate (YYYY-MM-DD, JST) より前の友だち id を、古い順に最大 limit 件。
+ *
+ * 記録が 1 行も無く、cutoff より前に作られたレポート / おすすめだけが残っている人も対象にする
+ * (最後に記録した日 = なし)。上限で記録だけ先に消えた人や、本人が食事記録を消した人の
+ * 作った物が、選ばれなくなって永久に残るのを防ぐ。作った物は「最後に記録した日」には数えない。
  */
 export async function listStaleRecordFriendIds(
   db: D1Database,
@@ -67,11 +89,15 @@ export async function listStaleRecordFriendIds(
            SELECT friend_id, substr(created_at, 1, 10) AS d FROM food_logs
            UNION ALL
            SELECT friend_id, substr(last_updated, 1, 10) AS d FROM daily_food_stats
+           UNION ALL
+           SELECT friend_id, NULL AS d FROM monthly_food_reports WHERE substr(generated_at, 1, 10) < ?1
+           UNION ALL
+           SELECT friend_id, NULL AS d FROM nutrition_recommendations WHERE substr(generated_at, 1, 10) < ?1
          )
         GROUP BY friend_id
-       HAVING MAX(d) < ?
+       HAVING MAX(d) IS NULL OR MAX(d) < ?1
         ORDER BY last_used ASC, friend_id ASC
-        LIMIT ?`,
+        LIMIT ?2`,
     )
     .bind(cutoffDate, limit)
     .all<{ friend_id: string; last_used: string }>();
@@ -111,7 +137,15 @@ export async function planFriendRecordDeletion(
   cutoffDate: string,
   limits: { maxRows: number; maxImages: number },
 ): Promise<FriendDeletionPlan> {
-  const plan: FriendDeletionPlan = { healthIds: [], intakeIds: [], foodRows: [], statsDates: [], truncated: false };
+  const plan: FriendDeletionPlan = {
+    healthIds: [],
+    intakeIds: [],
+    foodRows: [],
+    statsDates: [],
+    reportMonths: [],
+    recommendationIds: [],
+    truncated: false,
+  };
   if (limits.maxRows <= 0) {
     plan.truncated = true;
     return plan;
@@ -131,12 +165,18 @@ export async function planFriendRecordDeletion(
          UNION ALL
          SELECT 'stats' AS t, date AS k, NULL AS img, last_updated AS d FROM daily_food_stats
           WHERE friend_id = ?1 AND substr(last_updated, 1, 10) < ?2
+         UNION ALL
+         SELECT 'report' AS t, year_month AS k, NULL AS img, generated_at AS d FROM monthly_food_reports
+          WHERE friend_id = ?1 AND substr(generated_at, 1, 10) < ?2
+         UNION ALL
+         SELECT 'reco' AS t, id AS k, NULL AS img, generated_at AS d FROM nutrition_recommendations
+          WHERE friend_id = ?1 AND substr(generated_at, 1, 10) < ?2
        )
        ORDER BY substr(d, 1, 10) ASC, t ASC, k ASC
        LIMIT ?3`,
     )
     .bind(friendId, cutoffDate, limits.maxRows + 1)
-    .all<{ t: 'health' | 'intake' | 'food' | 'stats'; k: string; img: string | null; d: string }>();
+    .all<{ t: 'health' | 'intake' | 'food' | 'stats' | 'report' | 'reco'; k: string; img: string | null; d: string }>();
 
   let rows = 0;
   let images = 0;
@@ -156,7 +196,9 @@ export async function planFriendRecordDeletion(
     if (r.t === 'health') plan.healthIds.push(r.k);
     else if (r.t === 'intake') plan.intakeIds.push(r.k);
     else if (r.t === 'food') plan.foodRows.push({ id: r.k, imageUrl: r.img });
-    else plan.statsDates.push(r.k);
+    else if (r.t === 'stats') plan.statsDates.push(r.k);
+    else if (r.t === 'report') plan.reportMonths.push(r.k);
+    else plan.recommendationIds.push(r.k);
   }
   return plan;
 }
@@ -168,11 +210,13 @@ export function planCounts(plan: FriendDeletionPlan): FriendRecordCounts {
     intake: plan.intakeIds.length,
     food: plan.foodRows.length,
     stats: plan.statsDates.length,
+    reports: plan.reportMonths.length,
+    recommendations: plan.recommendationIds.length,
   };
 }
 
 /**
- * 計画の行を 4 テーブルから 1 トランザクション (db.batch) で消し、消した件数を返す。
+ * 計画の行を 6 テーブルから 1 トランザクション (db.batch) で消し、消した件数を返す。
  * どの DELETE にも「その人に cutoff 以降の記録が無いこと」を付けるので、
  * 本人がまた記録を始めていたら 0 件で終わる (過去の記録も消さない)。
  */
@@ -200,8 +244,10 @@ export async function deletePlannedFriendRecords(
   add('food', `DELETE FROM food_logs WHERE friend_id = ?1 AND substr(created_at, 1, 10) < ?2 AND id IN`, plan.foodRows.map((r) => r.id));
   add('intake', `DELETE FROM intake_logs WHERE friend_id = ?1 AND substr(created_at, 1, 10) < ?2 AND id IN`, plan.intakeIds);
   add('health', `DELETE FROM health_logs WHERE friend_id = ?1 AND substr(created_at, 1, 10) < ?2 AND id IN`, plan.healthIds);
+  add('reports', `DELETE FROM monthly_food_reports WHERE friend_id = ?1 AND substr(generated_at, 1, 10) < ?2 AND year_month IN`, plan.reportMonths);
+  add('recommendations', `DELETE FROM nutrition_recommendations WHERE friend_id = ?1 AND substr(generated_at, 1, 10) < ?2 AND id IN`, plan.recommendationIds);
 
-  const counts: FriendRecordCounts = { health: 0, intake: 0, food: 0, stats: 0 };
+  const counts: FriendRecordCounts = { health: 0, intake: 0, food: 0, stats: 0, reports: 0, recommendations: 0 };
   if (parts.length === 0) return counts;
   const results = await db.batch(parts.map((p) => p.stmt));
   results.forEach((res, i) => {

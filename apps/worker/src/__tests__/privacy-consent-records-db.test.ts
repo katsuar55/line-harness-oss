@@ -55,6 +55,18 @@ function addStats(friendId: string, date: string, lastUpdated: string): void {
   ).run(friendId, date, lastUpdated);
 }
 
+function addReport(friendId: string, yearMonth: string, generatedAt: string): void {
+  raw.prepare(
+    `INSERT INTO monthly_food_reports (friend_id, year_month, summary_text, generated_at) VALUES (?, ?, 'まとめ', ?)`,
+  ).run(friendId, yearMonth, generatedAt);
+}
+function addReco(friendId: string, id: string, generatedAt: string): void {
+  raw.prepare(
+    `INSERT INTO nutrition_recommendations (id, friend_id, generated_at, deficit_json, sku_suggestions_json, ai_message)
+     VALUES (?, ?, ?, '[]', '[]', 'おすすめ')`,
+  ).run(id, friendId, generatedAt);
+}
+
 describe('privacy_consents', () => {
   it('初回の同意で 1 行できる', async () => {
     await upsertPrivacyConsent(db, { friendId: 'F1', consentType: 'records_v1', policyVersion: '2026-12' }, 'c1', '2026-12-13T10:00:00.000+09:00');
@@ -175,7 +187,7 @@ describe('record-retention の DB 層', () => {
   it('計画: cutoff より前の行を古い順に全部 (上限内なら truncated=false)', async () => {
     seedMixed();
     const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 100, maxImages: 100 });
-    expect(planCounts(plan)).toEqual({ health: 1, intake: 1, food: 3, stats: 1 });
+    expect(planCounts(plan)).toEqual({ health: 1, intake: 1, food: 3, stats: 1, reports: 0, recommendations: 0 });
     expect(plan.foodRows.map((r) => r.id)).toEqual(['fd-a', 'fd-b', 'fd-c']);
     expect(plan.truncated).toBe(false);
   });
@@ -183,7 +195,7 @@ describe('record-retention の DB 層', () => {
   it('計画: 行の上限で古い方から切る', async () => {
     seedMixed();
     const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 3, maxImages: 100 });
-    expect(planCounts(plan)).toEqual({ health: 1, intake: 1, food: 1, stats: 0 });
+    expect(planCounts(plan)).toEqual({ health: 1, intake: 1, food: 1, stats: 0, reports: 0, recommendations: 0 });
     expect(plan.foodRows.map((r) => r.id)).toEqual(['fd-a']);
     expect(plan.truncated).toBe(true);
   });
@@ -199,7 +211,7 @@ describe('record-retention の DB 層', () => {
   it('削除: 計画した行だけを消す (計画外の古い行・他人の行は残る)', async () => {
     seedMixed();
     const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 3, maxImages: 100 });
-    expect(await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).toEqual({ health: 1, intake: 1, food: 1, stats: 0 });
+    expect(await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).toEqual({ health: 1, intake: 1, food: 1, stats: 0, reports: 0, recommendations: 0 });
     expect(count(`SELECT COUNT(*) AS n FROM food_logs WHERE friend_id = 'F1'`)).toBe(2);
     expect(count(`SELECT COUNT(*) AS n FROM daily_food_stats WHERE friend_id = 'F1'`)).toBe(1);
     expect(count(`SELECT COUNT(*) AS n FROM health_logs WHERE friend_id = 'F2'`)).toBe(1);
@@ -209,7 +221,7 @@ describe('record-retention の DB 層', () => {
     seedMixed();
     const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 100, maxImages: 100 });
     addIntake('F1', '2026-12-13T08:00:00.000+09:00'); // 計画の後に記録
-    expect(await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).toEqual({ health: 0, intake: 0, food: 0, stats: 0 });
+    expect(await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).toEqual({ health: 0, intake: 0, food: 0, stats: 0, reports: 0, recommendations: 0 });
     expect(count(`SELECT COUNT(*) AS n FROM food_logs WHERE friend_id = 'F1'`)).toBe(3);
     expect(count(`SELECT COUNT(*) AS n FROM health_logs WHERE friend_id = 'F1'`)).toBe(1);
   });
@@ -229,6 +241,72 @@ describe('record-retention の DB 層', () => {
     for (let i = 0; i < 200; i++) addFood('F3', `fd-many-${String(i).padStart(3, '0')}`, '2025-01-01T12:00:00.000');
     const plan = await planFriendRecordDeletion(db, 'F3', CUTOFF, { maxRows: 1000, maxImages: 1000 });
     expect(plan.foodRows).toHaveLength(200);
-    expect(await deletePlannedFriendRecords(db, 'F3', CUTOFF, plan)).toEqual({ health: 0, intake: 0, food: 200, stats: 0 });
+    expect(await deletePlannedFriendRecords(db, 'F3', CUTOFF, plan)).toEqual({ health: 0, intake: 0, food: 200, stats: 0, reports: 0, recommendations: 0 });
+  });
+});
+
+describe('記録から作った物 (月ごとの食事レポート・栄養のおすすめ)', () => {
+  const CUTOFF = '2025-12-13';
+
+  it('「最後に記録した日」には含めない: 記録が古ければ、新しいレポート / おすすめがあっても対象', async () => {
+    addHealth('F1', '2025-01-01T09:00:00.000+09:00');
+    addReport('F1', '2026-11', '2026-12-01T09:00:00.000');
+    addReco('F1', 'rc-new', '2026-12-08T10:00:00.000');
+    expect(await listStaleRecordFriendIds(db, CUTOFF, 10)).toEqual(['F1']);
+    expect(await getFriendLastRecordDate(db, 'F1')).toBe('2025-01-01');
+  });
+
+  it('記録が無く、古い作った物だけが残る人も対象 (新しい物だけなら対象外)', async () => {
+    addReport('F1', '2024-11', '2024-12-01T09:00:00.000');
+    addReco('F2', 'rc-2', '2026-12-08T10:00:00.000');
+    addHealth('F3', '2026-12-10T09:00:00.000+09:00');
+    addReco('F3', 'rc-3', '2024-01-01T10:00:00.000'); // 最近記録している人は対象外
+    expect(await listStaleRecordFriendIds(db, CUTOFF, 10)).toEqual(['F1']);
+  });
+
+  it('計画: 作成日 (generated_at) が cutoff より前の行だけを入れる', async () => {
+    addHealth('F1', '2025-01-01T09:00:00.000+09:00');
+    addReport('F1', '2024-12', '2025-01-01T09:00:00.000');
+    addReport('F1', '2026-11', '2026-12-01T09:00:00.000'); // 期限より後に作られた → 残す
+    addReco('F1', 'rc-old', '2025-02-01T10:00:00.000');
+    addReco('F1', 'rc-new', '2026-12-08T10:00:00.000');
+    const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 100, maxImages: 100 });
+    expect(plan.reportMonths).toEqual(['2024-12']);
+    expect(plan.recommendationIds).toEqual(['rc-old']);
+    expect(await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).toEqual({
+      health: 1, intake: 0, food: 0, stats: 0, reports: 1, recommendations: 1,
+    });
+    expect(count(`SELECT COUNT(*) AS n FROM monthly_food_reports WHERE friend_id = 'F1'`)).toBe(1);
+    expect((raw.prepare(`SELECT id FROM nutrition_recommendations`).all() as Array<{ id: string }>).map((r) => r.id)).toEqual(['rc-new']);
+  });
+
+  it('計画: 作った物も行の上限に数える (古い順)', async () => {
+    addHealth('F1', '2025-01-01T09:00:00.000+09:00');
+    addReport('F1', '2024-12', '2025-01-02T09:00:00.000');
+    addReco('F1', 'rc-a', '2025-01-03T10:00:00.000');
+    const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 2, maxImages: 100 });
+    expect(planCounts(plan)).toEqual({ health: 1, intake: 0, food: 0, stats: 0, reports: 1, recommendations: 0 });
+    expect(plan.truncated).toBe(true);
+  });
+
+  it('削除: 計画の後に本人が記録していたら、作った物も消さない (NOT EXISTS)', async () => {
+    addHealth('F1', '2025-01-01T09:00:00.000+09:00');
+    addReport('F1', '2024-12', '2025-01-01T09:00:00.000');
+    addReco('F1', 'rc-a', '2025-01-03T10:00:00.000');
+    const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 100, maxImages: 100 });
+    addIntake('F1', '2026-12-13T08:00:00.000+09:00');
+    const deleted = await deletePlannedFriendRecords(db, 'F1', CUTOFF, plan);
+    expect(deleted.reports + deleted.recommendations + deleted.health).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM monthly_food_reports`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM nutrition_recommendations`)).toBe(1);
+  });
+
+  it('削除: 作った物の削除が失敗したら、記録も含めて全部戻る (1 トランザクション)', async () => {
+    addHealth('F1', '2025-01-01T09:00:00.000+09:00');
+    addReco('F1', 'rc-a', '2025-01-03T10:00:00.000');
+    const plan = await planFriendRecordDeletion(db, 'F1', CUTOFF, { maxRows: 100, maxImages: 100 });
+    raw.exec(`CREATE TRIGGER boom BEFORE DELETE ON nutrition_recommendations BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+    await expect(deletePlannedFriendRecords(db, 'F1', CUTOFF, plan)).rejects.toThrow();
+    expect(count(`SELECT COUNT(*) AS n FROM health_logs WHERE friend_id = 'F1'`)).toBe(1);
   });
 });
