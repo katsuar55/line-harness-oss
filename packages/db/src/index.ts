@@ -59,6 +59,8 @@ export * from './sub-link-tokens';
 export * from './sub-intents';
 export * from './coupon-redemption';
 export * from './referral-coupon-queue';
+export * from './privacy-consents';
+export * from './record-retention';
 
 /**
  * Thin wrapper around D1Database.

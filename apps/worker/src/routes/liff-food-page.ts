@@ -2,6 +2,9 @@ import { Hono } from 'hono';
 import type { Env } from '../index.js';
 import { liffWatchdogScriptTag } from '../utils/liff-watchdog.js';
 import { liffBackLinkScriptTag } from '../utils/liff-back-link.js';
+import { inlineScriptBody } from '../utils/inline-script.js';
+import { recordsConsentHtml, recordsConsentCss, recordsConsentJs } from './liff-portal-fragments/records-consent.js';
+import { RECORDS_CONSENT_TYPE, RECORDS_POLICY_VERSION, isPrivacyConsentEnabled } from '../services/privacy-consent.js';
 
 /**
  * LIFF 食事記録ページ (Phase 3 PR-5)
@@ -29,12 +32,13 @@ const foodPageHandler = (c: { env: Env['Bindings']; html: (html: string) => Resp
   const liffUrl = c.env.LIFF_URL || '';
   const workerUrl = c.env.WORKER_URL || '';
   const liffId = liffUrl.replace('https://liff.line.me/', '');
-  return c.html(foodPage(liffId, workerUrl));
+  // 記録の同意 gate (GATE-3): off のときは今と 1 byte も変わらない HTML
+  return c.html(foodPage(liffId, workerUrl, isPrivacyConsentEnabled(c.env)));
 };
 liffFoodPage.get('/liff/food', foodPageHandler as never);
 liffFoodPage.get('/liff/food/', foodPageHandler as never);
 
-function foodPage(liffId: string, apiBase: string): string {
+function foodPage(liffId: string, apiBase: string, recordsConsentOn = false): string {
   return `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -79,7 +83,7 @@ function foodPage(liffId: string, apiBase: string): string {
     details[open] .chevron{transform:rotate(180deg)}
     .chevron{transition:transform .2s}
     @media(hover:hover){.btn-primary:hover{box-shadow:0 4px 16px rgba(15,118,110,.25)}}
-  </style>
+  </style>${recordsConsentOn ? '\n  <style>\n    ' + recordsConsentCss() + '\n  </style>' : ''}
 </head>
 <body class="min-h-screen pb-20">
 
@@ -186,7 +190,7 @@ function foodPage(liffId: string, apiBase: string): string {
   </div>
 
   <!-- Toast -->
-  <div id="toast" role="status" aria-live="polite" class="fixed bottom-24 left-1/2 -translate-x-1/2 text-white px-5 py-2.5 rounded-2xl text-sm shadow-xl opacity-0 transition-opacity pointer-events-none z-50"></div>
+  <div id="toast" role="status" aria-live="polite" class="fixed bottom-24 left-1/2 -translate-x-1/2 text-white px-5 py-2.5 rounded-2xl text-sm shadow-xl opacity-0 transition-opacity pointer-events-none z-50"></div>${recordsConsentOn ? '\n  ' + recordsConsentHtml() : ''}
 
   <!-- Capture info modal -->
   <div id="capture-modal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;z-index:60;background:rgba(0,0,0,0.5);">
@@ -305,7 +309,7 @@ async function initLiff() {
     }
     setDefaultDateTime();
     await Promise.all([loadTodayStats(), loadHistory(true)]);
-    document.getElementById('loading').style.display = 'none';
+    document.getElementById('loading').style.display = 'none';${recordsConsentOn ? '\n    rcOnRecordTab(); // GATE-3: 未同意なら同意のシート' : ''}
   } catch (err) {
     console.error('LIFF init error:', err);
     showFatalError('読み込みに失敗しました。通信環境をご確認のうえ、もう一度開き直してください🌿');
@@ -536,7 +540,7 @@ function readNumberOrUndefined(id) {
   return n;
 }
 
-async function submitManual() {
+async function submitManual() {${recordsConsentOn ? '\n  if (!(await rcEnsure(submitManual))) return; // GATE-3' : ''}
   var ateAtRaw = (document.getElementById('m-ate-at') || {}).value;
   if (!ateAtRaw) { showToast('日時を入力してください'); return; }
   // datetime-local → ISO with local offset → convert to ISO via Date
@@ -578,7 +582,7 @@ async function submitManual() {
         ['m-calories','m-protein','m-fat','m-carbs'].forEach(function(id) { var el = document.getElementById(id); if (el) el.value = ''; });
         await Promise.all([loadTodayStats(), loadHistory(true)]);
       } else {
-        showToast((res && res.error) || '記録に失敗しました');
+        ${recordsConsentOn ? "if (res && res.error === 'consent_required') { rcOnConsentRequired(submitManual); } else { " : ''}showToast((res && res.error) || '記録に失敗しました');${recordsConsentOn ? ' }' : ''}
       }
     }
   } catch (e) {
@@ -638,7 +642,7 @@ function renderDemo() {
   listEl.innerHTML = '';
   demoLogs.forEach(function(l) { listEl.appendChild(renderLogCard(l)); });
   document.getElementById('load-more-btn').style.display = 'none';
-}
+}${recordsConsentOn ? '\n\n' + inlineScriptBody(recordsConsentJs({ consentType: RECORDS_CONSENT_TYPE, policyVersion: RECORDS_POLICY_VERSION })) : ''}
 
 // ─── Boot ───
 initLiff();

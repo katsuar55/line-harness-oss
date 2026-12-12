@@ -83,6 +83,7 @@ import type {
 } from '@line-crm/db';
 import { analyzeFriendNutrition } from '../services/nutrition-analyzer.js';
 import { generateAndStoreRecommendation } from '../services/nutrition-recommender.js';
+import { needsRecordsConsent, CONSENT_REQUIRED_ERROR } from '../services/privacy-consent.js';
 import type { Env } from '../index.js';
 
 const liffPortal = new Hono<Env>();
@@ -144,6 +145,19 @@ function getLiffUser(c: { get: (key: string) => unknown }) {
         followedAt?: string | null;
       }
     | undefined;
+}
+
+/**
+ * 記録の書き込み前の同意の確認 (GATE-3)。gate PRIVACY_CONSENT_ENABLED off なら常に null (D1 を読まない)。
+ * on かつ未同意なら 409 consent_required の応答を返す (呼び出し側はそれをそのまま返して書き込まない)。
+ * 読む API (自分の記録の表示) では呼ばない — 記録は消さず本人には見せ続ける方針。
+ */
+async function consentRequiredResponse(
+  c: { env: Env['Bindings']; json: (body: unknown, status: 409) => Response },
+  friendId: string,
+): Promise<Response | null> {
+  if (!(await needsRecordsConsent(c.env, friendId))) return null;
+  return c.json({ success: false, error: CONSENT_REQUIRED_ERROR }, 409);
 }
 
 // ═══════════════════════════════════════════════
@@ -838,6 +852,8 @@ liffPortal.post('/api/liff/intake', async (c) => {
   try {
     const user = getLiffUser(c);
     if (!user) return c.json({ success: false, error: 'Unauthorized' }, 401);
+    const consentBlock = await consentRequiredResponse(c, user.friendId);
+    if (consentBlock) return consentBlock;
 
     const body = await c.req.json<{
       productName?: string;
@@ -1155,6 +1171,8 @@ liffPortal.post('/api/liff/health/log', async (c) => {
   try {
     const user = getLiffUser(c);
     if (!user) return c.json({ success: false, error: 'Unauthorized' }, 401);
+    const consentBlock = await consentRequiredResponse(c, user.friendId);
+    if (consentBlock) return consentBlock;
 
     const { logDate, weight, condition, skinCondition, meals, sleepHours, note, bowelForm, bowelCount, mood } =
       await c.req.json<{
@@ -2204,6 +2222,8 @@ liffPortal.post('/api/liff/food/log', async (c) => {
   try {
     const user = getLiffUser(c);
     if (!user) return c.json({ success: false, error: 'Unauthorized' }, 401);
+    const consentBlock = await consentRequiredResponse(c, user.friendId);
+    if (consentBlock) return consentBlock;
 
     const body = await c.req.json<{
       ateAt?: string;
@@ -2661,6 +2681,8 @@ liffPortal.post('/api/liff/coach/regenerate', async (c) => {
   try {
     const user = getLiffUser(c);
     if (!user) return c.json({ success: false, error: 'Unauthorized' }, 401);
+    const consentBlock = await consentRequiredResponse(c, user.friendId);
+    if (consentBlock) return consentBlock;
 
     // 24h クールダウン
     const latest = await getLatestActiveRecommendation(c.env.DB, user.friendId);

@@ -38,6 +38,12 @@ import {
   isForeignFoodAiEnabled,
 } from '../services/foreign-food-ai-gate.js';
 import { downloadLineContent, LineContentError } from '../services/line-content.js';
+import {
+  CONSENT_REQUIRED_PHOTO_REPLY,
+  hasRecordsConsent,
+  isPrivacyConsentEnabled,
+  recordsTabUrl,
+} from '../services/privacy-consent.js';
 import { createAIRouterFromEnv } from '../services/ai-router-factory.js';
 import { issueCouponForFriend, WELCOME_VALID_DAYS } from '../services/shopify-coupon-issuer.js';
 import { auditSystem } from '../services/audit-logger.js';
@@ -1188,6 +1194,30 @@ async function handleEvent(
         .run();
     } catch (err) {
       console.error('Failed to log incoming image message:', err);
+    }
+
+    // 記録の同意 gate (GATE-3, 既定 off = 何もしない)。on かつ未同意なら写真を保存せず
+    //   (food_logs / R2 に何も残さない)、ミニアプリでの同意を案内して終える。
+    //   同意の有無が分からない (D1 エラー) ときも保存しない側に倒す。
+    if (isPrivacyConsentEnabled(env)) {
+      let consented = false;
+      try {
+        consented = await hasRecordsConsent(db, friend.id);
+      } catch (err) {
+        console.error('records consent lookup failed:', err instanceof Error ? err.name : 'unknown');
+      }
+      if (!consented) {
+        const recordsUrl = recordsTabUrl(env?.LIFF_URL);
+        const text = recordsUrl
+          ? `${CONSENT_REQUIRED_PHOTO_REPLY}\n${recordsUrl}`
+          : CONSENT_REQUIRED_PHOTO_REPLY;
+        try {
+          await lineClient.replyMessage(event.replyToken, [buildMessage('text', text)]);
+        } catch (err) {
+          console.error('Failed to send consent-required reply:', err instanceof Error ? err.name : 'unknown');
+        }
+        return;
+      }
     }
 
     // food_logs に pending 行を先に作る (失敗してもログは残す方針)

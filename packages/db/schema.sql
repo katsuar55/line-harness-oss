@@ -2158,6 +2158,17 @@ CREATE TABLE IF NOT EXISTS line_referral_coupon_queue (
   FOREIGN KEY (line_account_id) REFERENCES line_accounts(id) ON DELETE SET NULL
 );
 
+-- from 081_privacy_consents.sql
+CREATE TABLE IF NOT EXISTS privacy_consents (
+  id             TEXT PRIMARY KEY,
+  friend_id      TEXT NOT NULL REFERENCES friends(id) ON DELETE CASCADE,
+  consent_type   TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  consented_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  revoked_at     TEXT,
+  UNIQUE (friend_id, consent_type)
+);
+
 -- Indexes from migrations
 CREATE INDEX IF NOT EXISTS idx_entry_routes_ref ON entry_routes (ref_code);
 CREATE INDEX IF NOT EXISTS idx_ref_tracking_ref    ON ref_tracking (ref_code);

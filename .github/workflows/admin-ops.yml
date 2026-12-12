@@ -111,6 +111,15 @@ name: Admin Ops
 #   enable-coupon-sweep:
 #     COUPON_SWEEP_ENABLED=true。日次 JST 03:40 の期限 sweep + queue T2 活性化を開放。
 #     前提: migration 079 適用済み (機械チェックする)。
+#   apply-migration-081:
+#     migration 081 (privacy_consents = ミニアプリの記録の同意。GATE-3)。CREATE TABLE IF NOT EXISTS のみ = additive・冪等。
+#     gate PRIVACY_CONSENT_ENABLED が既定 off なので、適用しただけでは本番の挙動は変わらない。
+#   enable-privacy-consent / disable-privacy-consent:
+#     PRIVACY_CONSENT_ENABLED=true / false。enable は migration 081 の適用を機械チェックしてから。
+#     ⚠️ enable はプライバシーポリシーの改定 (同意の記録・保存期間) を公開した同じ日に行う。
+#   enable-record-retention-dry-run / enable-record-retention / disable-record-retention:
+#     記録の12か月での自動削除。dry-run は数えるだけ (RECORD_RETENTION_DRY_RUN=true)。
+#     本削除 (DRY_RUN=false) は dry-run の件数を確かめた後だけ。disable は ENABLED=false。
 #   apply-migration-080:
 #     migration 080 (loyalty_rank_discounts.shopify_deactivated_at = supersede 済みランクコードの
 #     Shopify 側無効化マーカー)。ALTER ADD COLUMN + INDEX = additive・live-safe。
@@ -221,6 +230,12 @@ on:
           - apply-migration-078
           - apply-migration-079
           - apply-migration-080
+          - apply-migration-081
+          - enable-privacy-consent
+          - disable-privacy-consent
+          - enable-record-retention-dry-run
+          - enable-record-retention
+          - disable-record-retention
           - enable-coupon-sweep
           - enable-link-reward
           - disable-link-reward
@@ -735,6 +750,107 @@ jobs:
             --command "SELECT name FROM pragma_table_info('loyalty_rank_discounts') WHERE name='shopify_deactivated_at'" | tee -a "$GITHUB_STEP_SUMMARY"
           npx wrangler d1 execute naturism-line-crm --remote --json \
             --command "SELECT name FROM pragma_index_list('loyalty_rank_discounts') WHERE name='idx_loyalty_rank_discounts_pending_deactivation'" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # GATE-3: ミニアプリの記録の同意 (migration 081)。CREATE TABLE IF NOT EXISTS = additive・冪等。
+      - name: Apply migration 081 (privacy_consents, additive)
+        if: inputs.op == 'apply-migration-081'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npx wrangler d1 execute naturism-line-crm --remote \
+            --file ../../packages/db/migrations/081_privacy_consents.sql
+          echo '### Verification (table)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler d1 execute naturism-line-crm --remote --json \
+            --command "SELECT name FROM sqlite_master WHERE type='table' AND name='privacy_consents'" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Enable privacy consent (PRIVACY_CONSENT_ENABLED=true)
+        if: inputs.op == 'enable-privacy-consent'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TABLE=$(npx wrangler d1 execute naturism-line-crm --remote --json \
+            --command "SELECT name FROM sqlite_master WHERE type='table' AND name='privacy_consents'")
+          if ! echo "$TABLE" | grep -q 'privacy_consents'; then
+            echo '❌ privacy_consents が存在しません — apply-migration-081 を先に実行してください' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          TMP="$RUNNER_TEMP/secrets.privacy-consent-on.json"
+          printf '{"PRIVACY_CONSENT_ENABLED":"true"}' > "$TMP"
+          npx wrangler secret bulk "$TMP"
+          rm -f "$TMP"
+          echo '✅ PRIVACY_CONSENT_ENABLED=true (未同意の記録の書き込みは同意のシートへ)' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Secrets (names only)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler secret list >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disable privacy consent (PRIVACY_CONSENT_ENABLED=false)
+        if: inputs.op == 'disable-privacy-consent'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/secrets.privacy-consent-off.json"
+          printf '{"PRIVACY_CONSENT_ENABLED":"false"}' > "$TMP"
+          npx wrangler secret bulk "$TMP"
+          rm -f "$TMP"
+          echo '✅ PRIVACY_CONSENT_ENABLED=false (同意の仕組みを止めた。記録した同意の行は残る)' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Secrets (names only)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler secret list >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enable record retention (dry-run)
+        if: inputs.op == 'enable-record-retention-dry-run'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/secrets.retention-dry.json"
+          printf '{"RECORD_RETENTION_ENABLED":"true","RECORD_RETENTION_DRY_RUN":"true"}' > "$TMP"
+          npx wrangler secret bulk "$TMP"
+          rm -f "$TMP"
+          echo '✅ 自動削除を「数えるだけ」で開始 (JST 03:50 の tick。件数は cron_run_logs)' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Secrets (names only)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler secret list >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enable record retention (delete)
+        if: inputs.op == 'enable-record-retention'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/secrets.retention-on.json"
+          printf '{"RECORD_RETENTION_ENABLED":"true","RECORD_RETENTION_DRY_RUN":"false"}' > "$TMP"
+          npx wrangler secret bulk "$TMP"
+          rm -f "$TMP"
+          echo '✅ 自動削除を本削除で開始 (最後に記録した日から12か月)' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Secrets (names only)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler secret list >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disable record retention
+        if: inputs.op == 'disable-record-retention'
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          TMP="$RUNNER_TEMP/secrets.retention-off.json"
+          printf '{"RECORD_RETENTION_ENABLED":"false"}' > "$TMP"
+          npx wrangler secret bulk "$TMP"
+          rm -f "$TMP"
+          echo '✅ 自動削除を停止' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Secrets (names only)' >> "$GITHUB_STEP_SUMMARY"
+          npx wrangler secret list >> "$GITHUB_STEP_SUMMARY"
 
       # DB 管理文面の旧額「500円」残存監査 (read-only・PUBLIC ログには source/id/件数のみ)。
       - name: Audit stale coupon copy (500円 in DB-managed texts)
