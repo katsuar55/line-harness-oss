@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { Env } from '../index.js';
 import { liffWatchdogScriptTag } from '../utils/liff-watchdog.js';
 import { liffBackLinkScriptTag } from '../utils/liff-back-link.js';
+import { isPrivacyConsentEnabled } from '../services/privacy-consent.js';
 
 /**
  * LIFF 栄養コーチページ (Phase 4 PR-4)
@@ -29,12 +30,13 @@ const coachPageHandler = (c: { env: Env['Bindings']; html: (html: string) => Res
   const liffUrl = c.env.LIFF_URL || '';
   const workerUrl = c.env.WORKER_URL || '';
   const liffId = liffUrl.replace('https://liff.line.me/', '');
-  return c.html(coachPage(liffId, workerUrl));
+  // 記録の同意 gate (GATE-3): off のときは今と 1 byte も変わらない HTML
+  return c.html(coachPage(liffId, workerUrl, isPrivacyConsentEnabled(c.env)));
 };
 liffCoachPage.get('/liff/coach', coachPageHandler as never);
 liffCoachPage.get('/liff/coach/', coachPageHandler as never);
 
-function coachPage(liffId: string, apiBase: string): string {
+function coachPage(liffId: string, apiBase: string, recordsConsentOn = false): string {
   return `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -306,7 +308,7 @@ async function onRegenerate() {
     if (r.status === 429) {
       showToast('再生成は24時間に1回までです');
       return;
-    }
+    }${recordsConsentOn ? "\n    if (r.status === 409) {\n      showToast('ミニアプリの「記録」で、記録のご利用に同意いただくと使えます');\n      return;\n    }" : ''}
     if (r.status !== 200 || !r.body || !r.body.success) {
       showToast((r.body && r.body.error) || '再生成に失敗しました');
       return;

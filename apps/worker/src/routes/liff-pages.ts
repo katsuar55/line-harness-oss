@@ -12,6 +12,8 @@ import { shopAnchorsHtml, shopAnchorTarget, shopGridHtml, shopV2Css, shopV2Js } 
 import { navStateJs, navStateCss } from './liff-portal-fragments/nav-state.js';
 import { lineUtmJs } from './liff-portal-fragments/line-utm.js';
 import { rankHeroCss, rankHeroHtml, rankHeroJs } from './liff-portal-fragments/rank-hero.js';
+import { recordsConsentHtml, recordsConsentCss, recordsConsentJs } from './liff-portal-fragments/records-consent.js';
+import { RECORDS_CONSENT_TYPE, RECORDS_POLICY_VERSION, isPrivacyConsentEnabled } from '../services/privacy-consent.js';
 import { BUILD_SHA, buildMetaTag } from '../utils/build-info.js';
 
 const liffPages = new Hono<Env>();
@@ -75,7 +77,10 @@ const portalHandler = (c: { env: Env['Bindings']; html: (html: string) => Respon
   // 過去注文 backfill gate。off のとき「これまでのお買い物がランクに反映」を 1 箇所も書かない
   // (連携しても過去分は 1 円も反映されないため、書いた時点で嘘になる)。
   const memberBackfillOn = c.env.MEMBER_BACKFILL_ENABLED === 'true';
-  return c.html(portalPage(liffId, workerUrl, referralRewardOn, shopifyLinkUrl, portalBootstrapOn, subCardOn, homeIaOn, visualV2On, shopV2On, rankDiscountOn, accountLinkOtpOn, memberBackfillOn));
+  // 記録の同意 gate (GATE-3): on のとき「記録」タブ・記録の送信で同意のシートを出す。
+  // 既定 off = fragment を 1 byte も出さない (今と同じ HTML)。
+  const recordsConsentOn = isPrivacyConsentEnabled(c.env);
+  return c.html(portalPage(liffId, workerUrl, referralRewardOn, shopifyLinkUrl, portalBootstrapOn, subCardOn, homeIaOn, visualV2On, shopV2On, rankDiscountOn, accountLinkOtpOn, memberBackfillOn, recordsConsentOn));
 };
 liffPages.get('/liff/portal', portalHandler as never);
 liffPages.get('/liff/portal/', portalHandler as never);
@@ -93,6 +98,7 @@ function portalPage(
   rankDiscountOn = false,
   accountLinkOtpOn = false,
   memberBackfillOn = false,
+  recordsConsentOn = false,
 ): string {
   return `<!DOCTYPE html>
 <html lang="ja">
@@ -376,7 +382,7 @@ function portalPage(
     .active\\:scale-\\[0\\.98\\]:active{transform:translateY(1.5px) scale(.96) !important}
     @media(prefers-reduced-motion:reduce){.skeleton,.streak-fire,.ambassador-badge,.sparkle-dot,.rank-ambassador::before,.section,#quiz-result{animation:none !important}.btn-primary:active,.btn-coral:active,.meal-btn:active,.mood-btn:active,.skin-btn:active,.bowel-btn:active,button:active,.tap:active,label:active,a[onclick]:active{transform:none !important}.sr{opacity:1 !important;transform:none !important}.sr-in{transition:none !important}#scroll-progress,#scroll-leaf{display:none}}
   </style>
-  ${subCardOn ? '<style>\n    ' + subCardCss() + '\n  </style>' : ''}
+  ${subCardOn ? '<style>\n    ' + subCardCss() + '\n  </style>' : ''}${recordsConsentOn ? '\n  <style>\n    ' + recordsConsentCss() + '\n  </style>' : ''}
   ${homeIaOn ? '<style>\n    ' + homeIaCss() + '\n  </style>' : ''}
   ${visualV2On ? '<style>\n    ' + visualV2Css() + '\n  </style>' : ''}
   ${shopV2On ? '<style>\n    ' + shopV2Css() + '\n  </style>' : ''}
@@ -1147,7 +1153,7 @@ function portalPage(
 
   <!-- Toast -->
   <!-- z-index:70 = 再注文シート (60) の上にも出す (シート内のエラー通知が隠れない) -->
-  <div id="toast" role="status" aria-live="polite" style="z-index:70" class="fixed bottom-24 left-1/2 -translate-x-1/2 text-white px-5 py-2.5 rounded-2xl text-sm shadow-xl opacity-0 transition-opacity pointer-events-none z-50"></div>
+  <div id="toast" role="status" aria-live="polite" style="z-index:70" class="fixed bottom-24 left-1/2 -translate-x-1/2 text-white px-5 py-2.5 rounded-2xl text-sm shadow-xl opacity-0 transition-opacity pointer-events-none z-50"></div>${recordsConsentOn ? '\n  ' + recordsConsentHtml() : ''}
 
   <!-- Confetti overlay (採点R1: section-intake 内にあると home のワンタップ記録で紙吹雪が出なかった → body 直下へ) -->
   <div id="confetti-overlay" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;pointer-events:none;z-index:9999;"></div>
@@ -1705,7 +1711,7 @@ async function api(path, body = {}, opts = {}) {
   // HTTP status を透過 (エラー文字列の英文 sniffing をせず status code で判定できるように)
   if (json && typeof json === 'object' && json.status === undefined) { json.status = res.status; }
   // 401 = idToken 失効。どの呼び出し経路 (mutation 含む) でも全画面の再読み込み誘導へ
-  if (res.status === 401 && !isDemo && !opts.softAuth) { handleAuthExpired(); }
+  if (res.status === 401 && !isDemo && !opts.softAuth) { handleAuthExpired(); }${recordsConsentOn ? "\n  // GATE-3: 未同意の記録の書き込み (409) は同意のシートへ\n  if (res.status === 409 && json && json.error === 'consent_required') { rcOnConsentRequired(null); }" : ''}
   return json;
 }
 
@@ -1896,7 +1902,7 @@ function switchTab(name, keepScroll) {
   try { navMarkTab(name); } catch (e) { /* nav-state 未初期化でも タブ切替は動く */ }
 
   // Lazy load section data (4タブ再設計: 体調は「記録」に統合、旧 more は「マイアカウント」へ)
-  if (name === 'intake') { loadIntakeData(); initReminder(); loadHealthData(); }
+  if (name === 'intake') { loadIntakeData(); initReminder(); loadHealthData();${recordsConsentOn ? ' rcOnRecordTab();' : ''} }
   if (name === 'shop') {
     // deep-link 先行フェッチ済みなら 1 回だけ skip (double-fetch 回避)
     if (window.__shopPrefetched) { window.__shopPrefetched = false; }
@@ -2605,7 +2611,7 @@ function showConfetti() {
 }
 
 async function logIntake() {
-  if (isDemo) { showToast('DEMO: 記録しました! (連続6日)'); showConfetti(); return; }
+  if (isDemo) { showToast('DEMO: 記録しました! (連続6日)'); showConfetti(); return; }${recordsConsentOn ? '\n  if (!(await rcEnsure(logIntake))) return; // GATE-3: 未同意なら同意のシート' : ''}
   var btn = document.getElementById('intake-btn');
   // ラベル span だけを差し替える。btn.textContent を触ると beta バッジ要素ごと消え、
   // 復元時にラベルとバッジが連結した素テキストになる (初回タップで永久に壊れる)。
@@ -2643,7 +2649,7 @@ async function logMeal(mealType) {
     return;
   }
   var btn = document.getElementById('meal-' + mealType);
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled) return;${recordsConsentOn ? '\n  if (!(await rcEnsure(function () { logMeal(mealType); }))) return; // GATE-3' : ''}
   btn.disabled = true;
   try {
     var res = await api('/api/liff/intake', {
@@ -2977,7 +2983,7 @@ function updateSleepDisplay() {
 }
 
 async function saveHealthLog() {
-  if (isDemo) { showToast('DEMO: 体調を記録しました'); return; }
+  if (isDemo) { showToast('DEMO: 体調を記録しました'); return; }${recordsConsentOn ? '\n  if (!(await rcEnsure(saveHealthLog))) return; // GATE-3' : ''}
   var weight = parseFloat(document.getElementById('weight-input').value);
   var sleepHours = parseFloat(document.getElementById('sleep-slider').value);
   var note = document.getElementById('health-note').value;
@@ -5242,7 +5248,7 @@ function showQuizResultFromSite() {
 // ─── Init ───
 ${inlineScriptBody(reorderGuardJs())}
 ${shopV2On ? inlineScriptBody(shopV2Js()) : ''}
-${subCardOn ? inlineScriptBody(subCardJs()) : ''}
+${subCardOn ? inlineScriptBody(subCardJs()) : ''}${recordsConsentOn ? '\n' + inlineScriptBody(recordsConsentJs({ consentType: RECORDS_CONSENT_TYPE, policyVersion: RECORDS_POLICY_VERSION })) : ''}
 
 document.addEventListener('DOMContentLoaded', initLiff);
 

@@ -28,6 +28,7 @@ import { insertCronRunLog } from '@line-crm/db';
 import type { AIRouter } from '@line-crm/ai-provider';
 import { analyzeFriendNutrition } from './nutrition-analyzer.js';
 import { generateAndStoreRecommendation } from './nutrition-recommender.js';
+import { isPrivacyConsentEnabled, recordsConsentFilter } from './privacy-consent.js';
 
 const CRON_JOB_NAME = 'weekly-coach-push';
 
@@ -39,6 +40,8 @@ export interface WeeklyCoachPushEnv {
   DB: D1Database;
   LINE_CHANNEL_ACCESS_TOKEN: string;
   LIFF_URL?: string;
+  /** GATE-3: 'true' で記録の利用に同意した友だちだけを候補にする (未設定 = 従来どおり) */
+  PRIVACY_CONSENT_ENABLED?: string;
   // ANTHROPIC_API_KEY は AIRouter (caller 注入) に隠蔽されたため削除。
 }
 
@@ -157,7 +160,7 @@ export async function processWeeklyCoachPush(
   // 直近 7 日以内に reco がある friend は除外
   // active = is_following=1 AND is_blacklisted=0 AND line_user_id IS NOT NULL
   // schema.sql の friends テーブルに合わせる (is_blocked カラムはない)
-  const candidates = await loadCandidateFriends(env.DB, batchSize);
+  const candidates = await loadCandidateFriends(env.DB, batchSize, isPrivacyConsentEnabled(env));
 
   if (candidates.length === 0) {
     console.log('[weekly-coach-push] triggered=true evaluated=0 generated=0 pushed=0');
@@ -279,7 +282,13 @@ export async function processWeeklyCoachPush(
 // 候補抽出
 // ============================================================
 
-async function loadCandidateFriends(db: D1Database, batchSize: number): Promise<FriendRow[]> {
+async function loadCandidateFriends(
+  db: D1Database,
+  batchSize: number,
+  requireRecordsConsent = false,
+): Promise<FriendRow[]> {
+  // GATE-3: gate on のときは記録の利用に同意した友だちだけ (off は従来の SQL のまま)
+  const consent = requireRecordsConsent ? recordsConsentFilter('f.id') : null;
   // 直近 7 日以内に nutrition_recommendations が生成済の friend を除外
   // generated_at は JST ISO で保存されている (jstNow()) ので JST 起点で比較する。
   // SQLite の datetime('now', '-7 days', '+9 hours') で JST の 7 日前を計算。
@@ -296,11 +305,12 @@ async function loadCandidateFriends(db: D1Database, batchSize: number): Promise<
               FROM nutrition_recommendations AS nr
              WHERE nr.friend_id = f.id
                AND nr.generated_at >= datetime('now', '-7 days', '+9 hours')
-          )
+          )${consent ? `
+          AND ${consent.sql}` : ''}
         ORDER BY f.created_at ASC
         LIMIT ?`,
     )
-    .bind(batchSize)
+    .bind(...(consent ? consent.params : []), batchSize)
     .all<FriendRow>();
 
   return results ?? [];

@@ -24,6 +24,7 @@ import {
   jstNow,
 } from '@line-crm/db';
 import type { DailyFoodStats } from '@line-crm/db';
+import { recordsConsentFilter } from './privacy-consent.js';
 import {
   AIRouter,
   PROHIBITED_PHRASES,
@@ -77,6 +78,11 @@ export interface ProcessMonthlyFoodReportsOptions {
    * resolveProviders('nutrition-copy').length === 0 でもテンプレに自動 fallback.
    */
   router?: AIRouter;
+  /**
+   * true のとき、記録の利用に同意した友だちだけを対象にする (GATE-3, gate PRIVACY_CONSENT_ENABLED)。
+   * 省略 / false は従来どおり (privacy_consents に触れない)。
+   */
+  requireRecordsConsent?: boolean;
 }
 
 // ----------------------------------------------------------------
@@ -110,13 +116,20 @@ export async function processMonthlyFoodReports(
   const { yearMonth, fromDate, toDate } = previousMonthRange(now);
 
   // food_logs を持っていた friend のみ対象 (空ユーザに無駄にレポートを作らない)
+  // GATE-3: gate on のときは同意済みの友だちだけ (off は従来の SQL のまま)
+  const consent = options.requireRecordsConsent ? recordsConsentFilter('dfs.friend_id') : null;
   const friends = await db
     .prepare(
-      `SELECT DISTINCT friend_id
+      consent
+        ? `SELECT DISTINCT dfs.friend_id AS friend_id
+         FROM daily_food_stats AS dfs
+        WHERE dfs.date >= ? AND dfs.date <= ?
+          AND ${consent.sql}`
+        : `SELECT DISTINCT friend_id
          FROM daily_food_stats
         WHERE date >= ? AND date <= ?`,
     )
-    .bind(fromDate, toDate)
+    .bind(fromDate, toDate, ...(consent ? consent.params : []))
     .all<{ friend_id: string }>();
 
   let generated = 0;

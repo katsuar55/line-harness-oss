@@ -58,6 +58,7 @@ import { shopifyProducts } from './routes/shopify-products.js';
 import { analyticsRoutes } from './routes/analytics.js';
 import { liffPortal } from './routes/liff-portal.js';
 import { liffPortalBootstrap } from './routes/liff-portal-bootstrap.js';
+import { liffPrivacyConsent } from './routes/liff-privacy-consent.js';
 import { friendCoupon } from './routes/friend-coupon.js';
 import { adminOps } from './routes/admin-ops.js';
 import { faqAdmin } from './routes/faq-admin.js';
@@ -129,6 +130,8 @@ import { processCronCleanup } from './services/cron-cleanup.js';
 import { processAccountLinkCleanup } from './services/account-link-cleanup.js';
 import { processWebhookDeliveryCleanup } from './services/webhook-delivery-cleanup.js';
 import { processConversationLogCleanup } from './services/conversation-log-cleanup.js';
+import { processRecordRetention } from './services/record-retention.js';
+import { isPrivacyConsentEnabled } from './services/privacy-consent.js';
 import { processCouponExpirySweep } from './services/coupon-expiry-sweep.js';
 import { withHeartbeat } from './services/cron-heartbeat.js';
 import { createLogger } from './services/logger.js';
@@ -235,6 +238,19 @@ export type Env = {
     //   栄養の文章 (nutrition-copy) を外国の AI 事業者に送る。未設定 = 停止 (写真の保存は続ける)。
     //   利用目的の通知と同意の記録 (GATE-3) が整ってから 'true' にする。
     FOOD_AI_FOREIGN_ENABLED?: string;
+    // ミニアプリの「記録」の同意 (GATE-3, 2026-12): 'true' で未同意の人の記録の書き込みを
+    //   409 consent_required にし、ミニアプリに同意のシートを出す。LINE の食事写真は未同意なら
+    //   保存しない。月ごとの食事レポート・週ごとの栄養のおすすめは同意済みの人だけ。
+    //   既定 (未設定) = off — 今までどおり (privacy_consents に触れない)。
+    //   ⚠️ 有効化の前に migration 081 (privacy_consents) を適用すること。
+    PRIVACY_CONSENT_ENABLED?: string;
+    // 記録の保持期間 (GATE-3): 'true' で最後の利用から 12 か月を過ぎた人の記録・食事写真を
+    //   JST 03:50-03:54 の cron で削除する (1 回の上限あり・続きは翌日)。既定 off。
+    //   RECORD_RETENTION_DRY_RUN='true' のときは件数を数えてログに出すだけで消さない。
+    //   RECORD_RETENTION_FORCE='true' で時間帯の判定を bypass (手動・テスト用)。
+    RECORD_RETENTION_ENABLED?: string;
+    RECORD_RETENTION_DRY_RUN?: string;
+    RECORD_RETENTION_FORCE?: string;
     // クーポン期限 sweep + 紹介 queue T2 活性化 gate (順次活性化 R1, 2026-08-13):
     //   'true' で日次 JST 03:40 に ①3台帳の期限切れ status='expired' 確定 ②stuck activating 復旧
     //   ③待機 queue の次の 1 枚を活性化 + LINE push。⚠️ 有効化前に migration 079 適用が必要。
@@ -410,6 +426,7 @@ app.route('/', shopifyProducts);
 app.route('/api/analytics', analyticsRoutes);
 app.route('/', liffPortal);
 app.route('/', liffPortalBootstrap);
+app.route('/', liffPrivacyConsent);
 app.route('/', liffPages);
 app.route('/', liffFoodGraph);
 app.route('/', liffFoodPage);
@@ -708,7 +725,11 @@ async function scheduled(
       const { createAIRouterFromEnv } = await import('./services/ai-router-factory.js');
       const router = createAIRouterFromEnv(env);
       try {
-        const r = await processMonthlyFoodReports(env.DB, { router });
+        // GATE-3: PRIVACY_CONSENT_ENABLED on のときは同意済みの友だちだけ (off は従来どおり)
+        const r = await processMonthlyFoodReports(env.DB, {
+          router,
+          ...(isPrivacyConsentEnabled(env) ? { requireRecordsConsent: true } : {}),
+        });
         if (r.generated > 0 || r.errors > 0) {
           console.info(
             `monthly food reports: generated=${r.generated} skipped=${r.skipped} errors=${r.errors}`,
@@ -813,6 +834,16 @@ async function scheduled(
       }
     }).catch((err) =>
       console.error('conversation-log-cleanup failed', err instanceof Error ? err.name : 'unknown'),
+    ),
+  );
+
+  // ミニアプリの記録の保持期間 (GATE-3, 2026-12): 最後の利用から 12 か月を過ぎた人の
+  //   health_logs / intake_logs / food_logs / daily_food_stats と食事写真 (R2) を削除。
+  //   JST 03:50-03:54 のみ trigger (03:00〜03:40 の cleanup 系列と stagger)。1 回の上限あり・続きは翌日。
+  //   gate RECORD_RETENTION_ENABLED (既定 off = D1/R2 に触れない)。RECORD_RETENTION_DRY_RUN='true' は数えるだけ。
+  jobs.push(
+    processRecordRetention(env).catch((err) =>
+      console.error('record-retention failed', err instanceof Error ? err.name : 'unknown'),
     ),
   );
 
