@@ -293,8 +293,12 @@ export function ownedFoodImageKey(
     return null;
   }
   if (url.origin !== base.origin) return null;
-  const prefix = `/images/food/${foodLogId}.`;
-  if (!url.pathname.startsWith(prefix)) return null;
+  // 今の形 `/images/food/` と、古い形 `/api/images/food/` の両方を受ける
+  // (古い形の行を飛ばすと、期限を過ぎた画像が R2 に残るため)
+  const prefix = [`/images/food/${foodLogId}.`, `/api/images/food/${foodLogId}.`].find((p) =>
+    url.pathname.startsWith(p),
+  );
+  if (!prefix) return null;
   const ext = url.pathname.slice(prefix.length);
   if (!/^[a-z0-9]+$/.test(ext)) return null;
   return `food/${foodLogId}.${ext}`;
