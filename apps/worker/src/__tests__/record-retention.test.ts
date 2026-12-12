@@ -302,3 +302,49 @@ describe('レビュー指摘への守り', () => {
     expect(n(`SELECT COUNT(*) AS n FROM food_logs`)).toBe(0);
   });
 });
+
+describe('記録から作った物 (月ごとの食事レポート・栄養のおすすめ)', () => {
+  function addDerived(friendId: string, generatedDate: string, suffix: string): void {
+    raw.prepare(`INSERT INTO monthly_food_reports (friend_id, year_month, summary_text, generated_at) VALUES (?, ?, 'まとめ', ?)`)
+      .run(friendId, `${generatedDate.slice(0, 7)}`, `${generatedDate}T09:00:00.000`);
+    raw.prepare(`INSERT INTO nutrition_recommendations (id, friend_id, generated_at, deficit_json, sku_suggestions_json, ai_message) VALUES (?, ?, ?, '[]', '[]', 'x')`)
+      .run(`rc-${friendId}-${suffix}`, friendId, `${generatedDate}T10:00:00.000`);
+  }
+
+  it('記録と同じ人の、期限より前に作られた物を消し、件数を監査ログに残す', async () => {
+    seedOld('F1', '2024-06-01');
+    addDerived('F1', '2024-07-01', 'old');
+    seedOld('F2', '2026-11-01'); // 最近記録している人のは残す
+    addDerived('F2', '2024-07-01', 'old');
+    const r = await processRecordRetention(envOn(), { now: IN_WINDOW });
+    expect(r.rows).toEqual({ health: 1, intake: 1, food: 1, stats: 1, reports: 1, recommendations: 1 });
+    expect(n(`SELECT COUNT(*) AS n FROM monthly_food_reports WHERE friend_id = 'F1'`)).toBe(0);
+    expect(n(`SELECT COUNT(*) AS n FROM nutrition_recommendations WHERE friend_id = 'F1'`)).toBe(0);
+    expect(n(`SELECT COUNT(*) AS n FROM monthly_food_reports WHERE friend_id = 'F2'`)).toBe(1);
+    expect(n(`SELECT COUNT(*) AS n FROM nutrition_recommendations WHERE friend_id = 'F2'`)).toBe(1);
+
+    const audit = raw.prepare(`SELECT metadata FROM audit_logs`).get() as { metadata: string };
+    expect(JSON.parse(audit.metadata)).toMatchObject({ monthlyFoodReports: 1, nutritionRecommendations: 1 });
+    expect(audit.metadata).not.toContain('rc-F1');
+  });
+
+  it('上限で記録だけ先に消えても、翌日に残った作った物を消す', async () => {
+    seedOld('F1', '2024-06-01');
+    addDerived('F1', '2024-07-01', 'old');
+    const first = await processRecordRetention(envOn(), { now: IN_WINDOW, maxRowsPerRun: 4 });
+    expect(first).toMatchObject({ capped: true, rows: { reports: 0, recommendations: 0 } });
+    expect(n(`SELECT COUNT(*) AS n FROM health_logs`)).toBe(0);
+    const second = await processRecordRetention(envOn(), { now: IN_WINDOW, maxRowsPerRun: 4 });
+    expect(second).toMatchObject({ rows: { reports: 1, recommendations: 1 } });
+    expect(n(`SELECT COUNT(*) AS n FROM nutrition_recommendations`)).toBe(0);
+  });
+
+  it('DRY_RUN は作った物も数えるだけで消さない', async () => {
+    seedOld('F1', '2024-06-01');
+    addDerived('F1', '2024-07-01', 'old');
+    const r = await processRecordRetention(envOn({ RECORD_RETENTION_DRY_RUN: 'true' }), { now: IN_WINDOW });
+    expect(r.rows).toMatchObject({ reports: 1, recommendations: 1 });
+    expect(n(`SELECT COUNT(*) AS n FROM monthly_food_reports`)).toBe(1);
+    expect(n(`SELECT COUNT(*) AS n FROM nutrition_recommendations`)).toBe(1);
+  });
+});

@@ -3,7 +3,9 @@
  *
  * 対象: 友だちごとの「最後に記録した日」(health_logs / intake_logs / food_logs の作成日、
  *   daily_food_stats の最終更新日のうち一番新しい日) が 12 か月より前の人の
- *   health_logs / intake_logs / food_logs / daily_food_stats と、food_logs が持つ画像 (R2 `food/<id>.<ext>`)。
+ *   health_logs / intake_logs / food_logs / daily_food_stats と、food_logs が持つ画像 (R2 `food/<id>.<ext>`)、
+ *   記録から作った monthly_food_reports / nutrition_recommendations (2026-12-13 オーナー決定)。
+ *   作った物は「最後に記録した日」の判定には含めない (自動で作る物で、本人が記録した日ではない)。
  *
  * 設計 (conversation-log-cleanup.ts と同じ型):
  *   - gate `RECORD_RETENTION_ENABLED` (既定 off = D1 にも R2 にも触れない)
@@ -20,7 +22,7 @@
  *   ② R2 を消す直前に「最後に記録した日」をもう一度確かめ、cutoff 以降になっていたら飛ばす
  *   ③ 画像を消す。消すのは「その行の id のキー (`food/<id>.<ext>`) で、URL が自分の Worker の
  *      `/images/food/` を指す」ものだけ (持ち主の確認)。合わない URL の画像は触らない (行は消す)
- *   ④ 4 テーブルの行を db.batch で 1 トランザクションで消す。DELETE には「その人に cutoff 以降の
+ *   ④ 6 テーブルの行を db.batch で 1 トランザクションで消す。DELETE には「その人に cutoff 以降の
  *      記録が無い」条件も付いている (②と④の間に記録が始まっても過去の記録を消さない)
  *   R2 の削除は何度やっても結果が同じなので、③の後に④が失敗しても、翌日の実行で
  *   同じ行が選ばれて③④をやり直せばよい (行が残っている限り画像の場所は分かる)。
@@ -56,7 +58,7 @@ export interface RecordRetentionOptions {
   maxFriendsPerRun?: number;
   /** 1 回に消す画像の上限 (既定 500) */
   maxImagesPerRun?: number;
-  /** 1 回に消す行の上限 (4 テーブル合計・既定 5,000) */
+  /** 1 回に消す行の上限 (6 テーブル合計・既定 5,000) */
   maxRowsPerRun?: number;
 }
 
@@ -91,7 +93,7 @@ const MAX_FRIENDS_HARD_LIMIT = 200;
 /** R2 の delete(keys[]) は 1 回 1,000 件まで */
 const R2_DELETE_CHUNK = 1000;
 
-const ZERO_ROWS: FriendRecordCounts = { health: 0, intake: 0, food: 0, stats: 0 };
+const ZERO_ROWS: FriendRecordCounts = { health: 0, intake: 0, food: 0, stats: 0, reports: 0, recommendations: 0 };
 
 export async function processRecordRetention(
   env: RecordRetentionEnv,
@@ -211,6 +213,8 @@ export async function processRecordRetention(
     intakeLogs: rows.intake,
     foodLogs: rows.food,
     dailyFoodStats: rows.stats,
+    monthlyFoodReports: rows.reports,
+    nutritionRecommendations: rows.recommendations,
     images,
     imagesSkipped,
     skippedActive,
@@ -325,11 +329,13 @@ function addCounts(a: FriendRecordCounts, b: FriendRecordCounts): FriendRecordCo
     intake: a.intake + b.intake,
     food: a.food + b.food,
     stats: a.stats + b.stats,
+    reports: a.reports + b.reports,
+    recommendations: a.recommendations + b.recommendations,
   };
 }
 
 function sumCounts(c: FriendRecordCounts): number {
-  return c.health + c.intake + c.food + c.stats;
+  return c.health + c.intake + c.food + c.stats + c.reports + c.recommendations;
 }
 
 function clampPositive(n: number, hardLimit: number): number {
